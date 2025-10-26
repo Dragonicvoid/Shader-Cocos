@@ -1,0 +1,132 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+
+CCEffect %{
+  techniques:
+  - name: opaque
+    passes:
+    - vert: unlit-vs:vert
+      frag: unlit-fs:frag
+      properties: &props
+        mainColor: { value: [1, 1, 1, 1], editor: { type: color } }
+        secondColor: { value: [1, 1, 1, 1], editor: { type: color } }
+        threshold: { value: 0.2 }
+        freshnel: { value: 1.0 }
+        depthTexture: { value: 'white' }
+}%
+
+CCProgram unlit-vs %{
+  precision highp float;
+  #include <legacy/input-standard>
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/local-batch>
+  #include <legacy/input-standard>
+  #include <legacy/fog-vs>
+  #include <legacy/shadow-map-vs>
+
+  in vec4 a_color;
+  #if HAS_SECOND_UV
+    in vec2 a_texCoord1;
+  #endif
+
+  out vec3 v_position;
+  out vec4 v_wpos;
+  out vec4 v_screenPos;
+  out vec3 v_normal;
+  out vec3 v_tangent;
+  out vec3 v_bitangent;
+  out vec2 v_uv;
+  out vec2 v_uv1;
+  out vec4 v_color;
+  out float v_depth;
+
+  float getDepth(vec3 worldPos) { 
+    vec4 viewPos = cc_matView * vec4(worldPos.xyz, 1.0); 
+    float depth = -viewPos.z / cc_nearFar.y; 
+    return depth; 
+  } 
+
+  vec4 vert () {
+    StandardVertInput In;
+    CCVertInput(In);
+
+    mat4 matWorld, matWorldIT;
+    CCGetWorldMatrixFull(matWorld, matWorldIT);
+
+    v_wpos = matWorld * In.position;
+    v_position = In.position.rgb;
+    v_normal = normalize((matWorldIT * vec4(In.normal, 0.0)).xyz);
+    v_tangent = normalize((matWorld * vec4(In.tangent.xyz, 0.0)).xyz);
+    v_bitangent = cross(v_normal, v_tangent) * In.tangent.w; // note the cross order
+    v_depth = getDepth(v_wpos.rgb);
+    v_screenPos = cc_matProj * (cc_matView * matWorld) * In.position;
+
+    v_uv = a_texCoord;
+    #if HAS_SECOND_UV
+      v_uv1 = a_texCoord1;
+    #endif
+    v_color = a_color;
+
+    return v_screenPos;
+  }
+}%
+
+CCProgram unlit-fs %{
+  precision highp float;
+  #include <legacy/output>
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/internal/embedded-alpha>
+  #include <legacy/fog-fs>
+
+  in vec2 v_uv;
+  in vec3 v_position;
+  in float v_depth;
+  in vec4 v_screenPos;
+  in vec3 v_normal;
+  in vec4 v_wpos;
+
+  uniform sampler2D depthTexture;
+
+  uniform Constant {
+    vec4 mainColor;
+    vec4 secondColor;
+  };
+
+  uniform Constant2 {
+    float threshold;
+    float freshnel;
+  };
+
+  float linearEyeDepth(float depth) {
+    float near = cc_nearFar.x;
+    float far = cc_nearFar.y;
+    float zc0 = (near - far) / near;
+    float zc1 = far / near;
+    vec4 bufferParams = vec4(zc0, zc1, zc0/far, zc1/far);
+    float linearDepth = 1.0 / (bufferParams.z * depth + bufferParams.w);
+    return linearDepth;
+  }
+
+  float linear01Depth(float depth) {
+    float near = cc_nearFar.x;
+    float far = cc_nearFar.y;
+    float zc0 = (near - far) / near;
+    float zc1 = far / near;
+    vec4 bufferParams = vec4(zc0, zc1, zc0/far, zc1/far);
+    float linearDepth = 1.0 / (bufferParams.x * depth + bufferParams.y);
+    return linearDepth;
+  }
+
+  vec4 frag () {
+    vec2 screenPos = v_screenPos.xy / v_screenPos.w * 0.5 + 0.5;
+    float buffDepth = linear01Depth(CCSampleWithAlphaSeparated(depthTexture, screenPos).r);
+
+    vec3 viewDir = normalize(cc_cameraPos.xyz - v_wpos.xyz);
+    float fresnel = 1.0 - clamp(abs(dot(v_normal, viewDir)), 0., 1.);
+
+    float dist = smoothstep(0., threshold, buffDepth - v_depth);
+    vec4 col = mix(secondColor, mainColor, dist);
+    col.a *= fresnel;
+
+    return col;
+  }
+}%
